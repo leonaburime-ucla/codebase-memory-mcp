@@ -15,6 +15,7 @@
  */
 #include "cbm.h" // cbm_alloc_init — bind 3rd-party allocators to mimalloc before any sqlite/git init
 #include "mcp/mcp.h"
+#include "mcp/mcp_http.h"
 #include "watcher/watcher.h"
 #include "pipeline/pipeline.h"
 #include "store/store.h"
@@ -25,9 +26,12 @@
 enum {
     MAIN_MIN_ARGC = 1,
     MAIN_CLI_ARGC = 2,
-    MAIN_FLAG_OFF = 5, /* strlen("--ui=") */
-    MAIN_PORT_OFF = 7, /* strlen("--port=") */
+    MAIN_FLAG_OFF = 5,  /* strlen("--ui=") */
+    MAIN_PORT_OFF = 7,  /* strlen("--port=") */
+    MAIN_TRANSPORT_OFF = 12, /* strlen("--transport=") */
+    MAIN_MCP_PORT_OFF = 11,  /* strlen("--mcp-port=") */
     MAIN_MAX_PORT = 65536,
+    MAIN_DEFAULT_MCP_PORT = 9751,
     PARENT_WATCHDOG_STACK_SIZE = 64 * CBM_SZ_1K, /* watchdog only polls — tiny stack suffices */
 };
 #define MAIN_RAM_FRACTION 0.5
@@ -290,6 +294,9 @@ static void print_help(void) {
     printf("  codebase-memory-mcp config <list|get|set|reset>\n");
     printf("  codebase-memory-mcp --version    Print version\n");
     printf("  codebase-memory-mcp --help       Print this help\n");
+    printf("\nTransport options:\n");
+    printf("  --transport=http   Run as HTTP server instead of stdio\n");
+    printf("  --mcp-port=N       Set MCP HTTP port (default 9751)\n");
     printf("\nUI options:\n");
     printf("  --ui=true    Enable HTTP graph visualization (persisted)\n");
     printf("  --ui=false   Disable HTTP graph visualization (persisted)\n");
@@ -367,6 +374,31 @@ static bool parse_ui_flags(int argc, char **argv, cbm_ui_config_t *cfg, bool *ex
         }
     }
     return changed;
+}
+
+/* Parse --transport= and --mcp-port= flags. */
+typedef struct {
+    bool use_http;
+    int mcp_port;
+} cbm_transport_config_t;
+
+static void parse_transport_flags(int argc, char **argv, cbm_transport_config_t *cfg) {
+    cfg->use_http = false;
+    cfg->mcp_port = MAIN_DEFAULT_MCP_PORT;
+    for (int i = SKIP_ONE; i < argc; i++) {
+        if (strncmp(argv[i], "--transport=", SLEN("--transport=")) == 0) {
+            const char *val = argv[i] + MAIN_TRANSPORT_OFF;
+            if (strcmp(val, "http") == 0) {
+                cfg->use_http = true;
+            }
+        }
+        if (strncmp(argv[i], "--mcp-port=", SLEN("--mcp-port=")) == 0) {
+            int p = (int)strtol(argv[i] + MAIN_MCP_PORT_OFF, NULL, CBM_DECIMAL_BASE);
+            if (p > 0 && p < MAIN_MAX_PORT) {
+                cfg->mcp_port = p;
+            }
+        }
+    }
 }
 
 /* Install platform-specific signal handlers. */
@@ -512,8 +544,17 @@ int main(int argc, char **argv) {
         cbm_log_warn("ui.no_assets", "hint", "rebuild with: make -f Makefile.cbm cbm-with-ui");
     }
 
-    /* Run MCP event loop (blocks until EOF or signal) */
-    int rc = cbm_mcp_server_run(g_server, stdin, stdout);
+    /* Parse transport flags */
+    cbm_transport_config_t transport_cfg;
+    parse_transport_flags(argc, argv, &transport_cfg);
+
+    /* Run MCP event loop (blocks until EOF/signal or HTTP shutdown) */
+    int rc;
+    if (transport_cfg.use_http) {
+        rc = cbm_mcp_http_run(g_server, transport_cfg.mcp_port);
+    } else {
+        rc = cbm_mcp_server_run(g_server, stdin, stdout);
+    }
     atomic_store(&g_shutdown, 1); /* unblock the watchdog poll loop */
 
     /* Shutdown */
